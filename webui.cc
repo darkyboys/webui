@@ -106,19 +106,43 @@ bool parse_call_json(std::string_view src, std::string& out_name, std::vector<st
 } // namespace
 
 struct Window::Impl {
+    struct SyncEvalState {
+        GMainLoop* loop = nullptr;
+        bool done = false;
+        bool timed_out = false;
+        std::string value;
+        std::string error;
+    };
+
     int timeout_ms = 5000;
+    int page_loaded_delay_ms = 0;
+    int auto_page_load_delay_ms = 0;
+    int auto_quit_delay_ms = 0;
+
     GtkWidget* window = nullptr;
     WebKitWebView* webview = nullptr;
     WebKitUserContentManager* ucm = nullptr;
 
     std::mutex mtx;
     std::unordered_map<std::string, Callback> callbacks;
+    LoadCallback on_page_loaded;
+    bool saw_load_finished = false;
+    bool loaded_scheduled_for_nav = false;
     std::string last_err;
+
+    SyncEvalState* active_eval = nullptr;
+    guint quit_idle_id = 0;
+    guint page_loaded_timer_id = 0;
+    guint auto_page_load_timer_id = 0;
+    guint auto_quit_timer_id = 0;
 
     std::atomic<bool> ready{false};
     std::atomic<bool> running{false};
     std::atomic<bool> visible{true};
     std::atomic<bool> debug_enabled{false};
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> dtor_done{false};
+    std::atomic<bool> quit_requested{false};
 
     void set_error(std::string msg) {
         std::lock_guard<std::mutex> lock(mtx);
@@ -140,13 +164,250 @@ struct Window::Impl {
         webkit_web_view_set_settings(webview, settings);
     }
 
+    void disconnect_signals() {
+        if (webview && WEBKIT_IS_WEB_VIEW(webview)) {
+            g_signal_handlers_disconnect_by_data(webview, this);
+        }
+        if (ucm && WEBKIT_IS_USER_CONTENT_MANAGER(ucm)) {
+            g_signal_handlers_disconnect_by_data(ucm, this);
+        }
+    }
+
+    void cancel_pending_timers() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (page_loaded_timer_id != 0) {
+            g_source_remove(page_loaded_timer_id);
+            page_loaded_timer_id = 0;
+        }
+        if (auto_page_load_timer_id != 0) {
+            g_source_remove(auto_page_load_timer_id);
+            auto_page_load_timer_id = 0;
+        }
+        if (auto_quit_timer_id != 0) {
+            g_source_remove(auto_quit_timer_id);
+            auto_quit_timer_id = 0;
+        }
+        if (quit_idle_id != 0) {
+            g_source_remove(quit_idle_id);
+            quit_idle_id = 0;
+        }
+        if (active_eval && active_eval->loop && g_main_loop_is_running(active_eval->loop)) {
+            active_eval->timed_out = true;
+            g_main_loop_quit(active_eval->loop);
+        }
+    }
+
+    void arm_auto_page_load_timer() {
+        LoadCallback cb;
+        int delay_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (auto_page_load_timer_id != 0) {
+                g_source_remove(auto_page_load_timer_id);
+                auto_page_load_timer_id = 0;
+            }
+            delay_ms = std::max(0, auto_page_load_delay_ms);
+            if (delay_ms <= 0 || !on_page_loaded || loaded_scheduled_for_nav) return;
+
+            cb = on_page_loaded;
+            struct AutoLoadCtx {
+                Impl* impl;
+                LoadCallback cb;
+            };
+            auto* ctx = new AutoLoadCtx{this, std::move(cb)};
+            auto_page_load_timer_id = g_timeout_add(
+                static_cast<guint>(delay_ms),
+                [](gpointer user_data) -> gboolean {
+                    auto* d = static_cast<AutoLoadCtx*>(user_data);
+                    Impl* self = d->impl;
+                    LoadCallback callback = std::move(d->cb);
+                    delete d;
+
+                    if (!self) return G_SOURCE_REMOVE;
+                    {
+                        std::lock_guard<std::mutex> guard(self->mtx);
+                        self->auto_page_load_timer_id = 0;
+                        if (self->loaded_scheduled_for_nav || !self->ready.load() ||
+                            self->destroyed.load() || self->quit_requested.load()) {
+                            return G_SOURCE_REMOVE;
+                        }
+                        self->loaded_scheduled_for_nav = true;
+                        if (self->page_loaded_timer_id != 0) {
+                            g_source_remove(self->page_loaded_timer_id);
+                            self->page_loaded_timer_id = 0;
+                        }
+                    }
+                    self->log_debug("auto_page_load deadline reached; firing page_loaded");
+                    self->invoke_page_loaded_callback(callback);
+                    return G_SOURCE_REMOVE;
+                },
+                ctx);
+        }
+    }
+
+    void arm_auto_quit_timer() {
+        int delay_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (auto_quit_timer_id != 0) {
+                g_source_remove(auto_quit_timer_id);
+                auto_quit_timer_id = 0;
+            }
+            delay_ms = std::max(0, auto_quit_delay_ms);
+            if (delay_ms <= 0) return;
+
+            auto_quit_timer_id = g_timeout_add(
+                static_cast<guint>(delay_ms),
+                [](gpointer user_data) -> gboolean {
+                    auto* self = static_cast<Impl*>(user_data);
+                    if (!self) return G_SOURCE_REMOVE;
+                    {
+                        std::lock_guard<std::mutex> guard(self->mtx);
+                        self->auto_quit_timer_id = 0;
+                    }
+                    if (!self->destroyed.load() && !self->quit_requested.load()) {
+                        self->log_debug("auto-quit timer expired");
+                        self->quit_requested.store(true);
+                        self->running.store(false);
+                        self->ready.store(false);
+                        self->cancel_pending_timers();
+                        self->destroy_gtk_window_once();
+                        if (gtk_main_level() > 0) {
+                            gtk_main_quit();
+                        }
+                    }
+                    return G_SOURCE_REMOVE;
+                },
+                this);
+        }
+    }
+
+    void destroy_gtk_window_once() {
+        if (destroyed.exchange(true)) return;
+        ready.store(false);
+        running.store(false);
+        visible.store(false);
+        disconnect_signals();
+
+        GtkWidget* win = window;
+        window = nullptr;
+        webview = nullptr;
+
+        if (win && GTK_IS_WIDGET(win)) {
+            gtk_widget_hide(win);
+            gtk_widget_destroy(win);
+        }
+        ucm = nullptr;
+    }
+
     static void on_destroy(GtkWidget*, gpointer data) {
         auto* self = static_cast<Impl*>(data);
-        self->running.store(false);
-        self->visible.store(false);
-        self->window = nullptr;
+        self->quit_requested.store(true);
+        self->cancel_pending_timers();
+        self->destroy_gtk_window_once();
         if (gtk_main_level() > 0) {
             gtk_main_quit();
+        }
+    }
+
+    void invoke_page_loaded_callback(LoadCallback cb) {
+        if (!cb) return;
+        try {
+            cb();
+        } catch (const std::exception& e) {
+            set_error(e.what());
+            log_debug(std::string("page_loaded error: ") + e.what());
+        }
+    }
+
+    void maybe_fire_page_loaded(WebKitWebView* web_view) {
+        if (!web_view || !ready.load() || destroyed.load() || quit_requested.load()) return;
+        if (webkit_web_view_get_estimated_load_progress(web_view) < 1.0) return;
+
+        LoadCallback cb;
+        int delay_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (!saw_load_finished || loaded_scheduled_for_nav || !on_page_loaded) return;
+            loaded_scheduled_for_nav = true;
+            if (auto_page_load_timer_id != 0) {
+                g_source_remove(auto_page_load_timer_id);
+                auto_page_load_timer_id = 0;
+            }
+            cb = on_page_loaded;
+            delay_ms = std::max(0, page_loaded_delay_ms);
+
+            if (delay_ms > 0) {
+                if (page_loaded_timer_id != 0) {
+                    g_source_remove(page_loaded_timer_id);
+                    page_loaded_timer_id = 0;
+                }
+                struct DelayedCtx {
+                    Impl* impl;
+                    LoadCallback cb;
+                };
+                auto* ctx = new DelayedCtx{this, std::move(cb)};
+                page_loaded_timer_id = g_timeout_add(
+                    static_cast<guint>(delay_ms),
+                    [](gpointer user_data) -> gboolean {
+                        auto* d = static_cast<DelayedCtx*>(user_data);
+                        Impl* self = d->impl;
+                        LoadCallback callback = std::move(d->cb);
+                        delete d;
+
+                        if (!self) return G_SOURCE_REMOVE;
+                        {
+                            std::lock_guard<std::mutex> guard(self->mtx);
+                            self->page_loaded_timer_id = 0;
+                        }
+                        if (self->ready.load() && !self->destroyed.load() && !self->quit_requested.load()) {
+                            self->invoke_page_loaded_callback(callback);
+                        }
+                        return G_SOURCE_REMOVE;
+                    },
+                    ctx);
+                return;
+            }
+        }
+
+        invoke_page_loaded_callback(cb);
+    }
+
+    static void on_load_changed(WebKitWebView* web_view,
+                               WebKitLoadEvent load_event,
+                               gpointer data) {
+        auto* self = static_cast<Impl*>(data);
+        if (!self->ready.load() || self->destroyed.load() || self->quit_requested.load()) return;
+
+        if (load_event == WEBKIT_LOAD_STARTED) {
+            {
+                std::lock_guard<std::mutex> lock(self->mtx);
+                if (self->page_loaded_timer_id != 0) {
+                    g_source_remove(self->page_loaded_timer_id);
+                    self->page_loaded_timer_id = 0;
+                }
+                self->saw_load_finished = false;
+                self->loaded_scheduled_for_nav = false;
+            }
+            self->arm_auto_page_load_timer();
+            return;
+        }
+        if (load_event == WEBKIT_LOAD_FINISHED) {
+            {
+                std::lock_guard<std::mutex> lock(self->mtx);
+                self->saw_load_finished = true;
+            }
+            self->maybe_fire_page_loaded(web_view);
+        }
+    }
+
+    static void on_progress_changed(WebKitWebView* web_view,
+                                    GParamSpec*,
+                                    gpointer data) {
+        auto* self = static_cast<Impl*>(data);
+        if (!self->ready.load() || self->destroyed.load() || self->quit_requested.load()) return;
+        if (webkit_web_view_get_estimated_load_progress(web_view) >= 1.0) {
+            self->maybe_fire_page_loaded(web_view);
         }
     }
 
@@ -156,6 +417,7 @@ struct Window::Impl {
                                GError* error,
                                gpointer data) {
         auto* self = static_cast<Impl*>(data);
+        if (!self->ready.load() || self->destroyed.load()) return;
         std::string msg = "Load failed";
         if (failing_uri) msg += std::string(" for ") + failing_uri;
         if (error && error->message) msg += std::string(": ") + error->message;
@@ -171,6 +433,10 @@ struct Window::Impl {
 
     static gboolean run_callback_idle(gpointer data) {
         auto* call = static_cast<PendingCall*>(data);
+        if (!call->impl || !call->impl->ready.load() || call->impl->destroyed.load()) {
+            delete call;
+            return G_SOURCE_REMOVE;
+        }
         Callback cb;
         {
             std::lock_guard<std::mutex> lock(call->impl->mtx);
@@ -196,8 +462,8 @@ struct Window::Impl {
                                WebKitJavascriptResult* result,
                                gpointer data) {
         auto* self = static_cast<Impl*>(data);
-        if (!result) {
-            self->log_debug("on_native_call received null WebKitJavascriptResult");
+        if (!self->ready.load() || self->destroyed.load() || self->quit_requested.load() || !result) {
+            self->log_debug("on_native_call ignored (not ready or null result)");
             return;
         }
 
@@ -222,14 +488,6 @@ struct Window::Impl {
         }
         g_idle_add(run_callback_idle, call);
     }
-
-    struct SyncEvalState {
-        GMainLoop* loop = nullptr;
-        bool done = false;
-        bool timed_out = false;
-        std::string value;
-        std::string error;
-    };
 
     static void on_eval_done(GObject* source, GAsyncResult* res, gpointer data) {
         auto* st = static_cast<SyncEvalState*>(data);
@@ -270,12 +528,16 @@ struct Window::Impl {
     }
 
     std::string eval_sync(const std::string& script) {
-        if (!ready.load() || !webview) {
+        if (!ready.load() || destroyed.load() || !webview) {
             throw BridgeError("WebKit window is not initialized");
         }
 
         auto* st = new SyncEvalState{};
         st->loop = g_main_loop_new(nullptr, FALSE);
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            active_eval = st;
+        }
 
         guint timer_id = g_timeout_add(static_cast<guint>(timeout_ms), on_eval_timeout, st);
         webkit_web_view_evaluate_javascript(
@@ -286,6 +548,12 @@ struct Window::Impl {
 
         if (!st->timed_out) {
             g_source_remove(timer_id);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (active_eval == st) {
+                active_eval = nullptr;
+            }
         }
         g_main_loop_unref(st->loop);
 
@@ -367,6 +635,9 @@ Window::Window(std::string title,
         }
     }
 
+    g_signal_connect(impl_->webview, "load-changed", G_CALLBACK(Impl::on_load_changed), impl_.get());
+    g_signal_connect(impl_->webview, "notify::estimated-load-progress",
+                     G_CALLBACK(Impl::on_progress_changed), impl_.get());
     g_signal_connect(impl_->webview, "load-failed", G_CALLBACK(Impl::on_load_failed), impl_.get());
 
     gtk_container_add(GTK_CONTAINER(impl_->window), GTK_WIDGET(impl_->webview));
@@ -374,11 +645,13 @@ Window::Window(std::string title,
 }
 
 Window::~Window() {
-    if (impl_ && impl_->window && GTK_IS_WIDGET(impl_->window)) {
-        GtkWidget* win = impl_->window;
-        impl_->window = nullptr;
-        gtk_widget_destroy(win);
-    }
+    if (!impl_) return;
+    if (impl_->dtor_done.exchange(true)) return;
+
+    impl_->quit_requested.store(true);
+    impl_->cancel_pending_timers();
+    impl_->destroy_gtk_window_once();
+    impl_.reset();
 }
 
 void Window::create_function(std::string name, Callback cb) {
@@ -389,8 +662,48 @@ void Window::create_function(std::string name, Callback cb) {
     impl_->callbacks[std::move(name)] = std::move(cb);
 }
 
+void Window::page_loaded(LoadCallback cb, int delay_ms) {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->on_page_loaded = std::move(cb);
+    impl_->page_loaded_delay_ms = std::max(0, delay_ms);
+}
+
+void Window::set_page_loaded_delay(int delay_ms) {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->page_loaded_delay_ms = std::max(0, delay_ms);
+}
+
+int Window::page_loaded_delay() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    return impl_->page_loaded_delay_ms;
+}
+
+void Window::set_auto_page_load(int timeout_ms) {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->auto_page_load_delay_ms = std::max(0, timeout_ms);
+    if (impl_->auto_page_load_delay_ms == 0 && impl_->auto_page_load_timer_id != 0) {
+        g_source_remove(impl_->auto_page_load_timer_id);
+        impl_->auto_page_load_timer_id = 0;
+    }
+}
+
+int Window::auto_page_load_ms() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    return impl_->auto_page_load_delay_ms;
+}
+
+void Window::set_auto_quit_ms(int timeout_ms) {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->auto_quit_delay_ms = std::max(0, timeout_ms);
+}
+
+int Window::auto_quit_ms() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    return impl_->auto_quit_delay_ms;
+}
+
 void Window::execute_js(std::string_view script) {
-    if (!impl_->ready.load() || !impl_->webview) {
+    if (!impl_->ready.load() || impl_->destroyed.load() || !impl_->webview) {
         throw BridgeError("WebKit window is not initialized");
     }
     struct EvalCtx {
@@ -412,7 +725,7 @@ void Window::execute_js(std::string_view script) {
             JSCValue* val = webkit_web_view_evaluate_javascript_finish(
                 WEBKIT_WEB_VIEW(src), res, &err);
             if (err) {
-                if (c->impl && c->impl->ready.load()) {
+                if (c->impl && c->impl->ready.load() && !c->impl->destroyed.load()) {
                     c->impl->set_error(err->message ? err->message : "execute_js error");
                     c->impl->log_debug(std::string("execute_js error: ") +
                                          (err->message ? err->message : "unknown"));
@@ -436,7 +749,7 @@ std::string Window::execute_js_and_get_complex(std::string_view body) {
 }
 
 void Window::load_html(std::string_view html, std::string_view base_uri) {
-    if (!impl_->ready.load() || !impl_->webview) {
+    if (!impl_->ready.load() || impl_->destroyed.load() || !impl_->webview) {
         throw BridgeError("WebKit window is not initialized");
     }
     const bool all_whitespace = std::all_of(html.begin(), html.end(), [](unsigned char c) {
@@ -451,7 +764,7 @@ void Window::load_html(std::string_view html, std::string_view base_uri) {
 }
 
 void Window::load_url(std::string_view url) {
-    if (!impl_->ready.load() || !impl_->webview) {
+    if (!impl_->ready.load() || impl_->destroyed.load() || !impl_->webview) {
         throw BridgeError("WebKit window is not initialized");
     }
     if (url.empty()) {
@@ -463,12 +776,13 @@ void Window::load_url(std::string_view url) {
 
 void Window::show() {
     impl_->visible.store(true);
-    if (!impl_->ready.load() || !impl_->window) return;
+    if (!impl_->ready.load() || impl_->destroyed.load() || impl_->quit_requested.load() || !impl_->window) return;
 
     Impl* self = impl_.get();
     g_idle_add([](gpointer data) -> gboolean {
         auto* impl = static_cast<Impl*>(data);
-        if (impl->window && GTK_IS_WIDGET(impl->window) && impl->visible.load()) {
+        if (impl->ready.load() && !impl->destroyed.load() && !impl->quit_requested.load() &&
+            impl->window && GTK_IS_WIDGET(impl->window) && impl->visible.load()) {
             gtk_widget_show_all(impl->window);
         }
         return G_SOURCE_REMOVE;
@@ -477,12 +791,13 @@ void Window::show() {
 
 void Window::hide() {
     impl_->visible.store(false);
-    if (!impl_->ready.load() || !impl_->window) return;
+    if (!impl_->ready.load() || impl_->destroyed.load() || impl_->quit_requested.load() || !impl_->window) return;
 
     Impl* self = impl_.get();
     g_idle_add([](gpointer data) -> gboolean {
         auto* impl = static_cast<Impl*>(data);
-        if (impl->window && GTK_IS_WIDGET(impl->window) && !impl->visible.load()) {
+        if (impl->ready.load() && !impl->destroyed.load() && !impl->quit_requested.load() &&
+            impl->window && GTK_IS_WIDGET(impl->window) && !impl->visible.load()) {
             gtk_widget_hide(impl->window);
         }
         return G_SOURCE_REMOVE;
@@ -495,7 +810,7 @@ bool Window::is_visible() const noexcept {
 
 void Window::set_debug(bool enabled) {
     impl_->debug_enabled.store(enabled);
-    if (impl_->ready.load()) {
+    if (impl_->ready.load() && !impl_->destroyed.load()) {
         impl_->apply_devtools();
     }
 }
@@ -505,7 +820,7 @@ bool Window::debug() const noexcept {
 }
 
 void Window::run() {
-    if (!impl_->ready.load() || !impl_->window) {
+    if (!impl_->ready.load() || impl_->destroyed.load() || impl_->quit_requested.load() || !impl_->window) {
         throw BridgeError("Cannot run uninitialized window (check DISPLAY)");
     }
     impl_->running.store(true);
@@ -514,19 +829,32 @@ void Window::run() {
     } else {
         gtk_widget_hide(impl_->window);
     }
+    impl_->arm_auto_quit_timer();
     gtk_main();
 }
 
 void Window::quit() {
-    if (!impl_->running.exchange(false)) return;
-    g_idle_add([](gpointer data) -> gboolean {
-        auto* self = static_cast<Impl*>(data);
-        self->running.store(false);
+    if (impl_->quit_requested.exchange(true)) return;
+    impl_->running.store(false);
+    impl_->ready.store(false);
+
+    Impl* self = impl_.get();
+    std::lock_guard<std::mutex> lock(self->mtx);
+    if (self->quit_idle_id != 0) return;
+
+    self->quit_idle_id = g_idle_add([](gpointer data) -> gboolean {
+        auto* impl = static_cast<Impl*>(data);
+        {
+            std::lock_guard<std::mutex> guard(impl->mtx);
+            impl->quit_idle_id = 0;
+        }
+        impl->cancel_pending_timers();
+        impl->destroy_gtk_window_once();
         if (gtk_main_level() > 0) {
             gtk_main_quit();
         }
         return G_SOURCE_REMOVE;
-    }, impl_.get());
+    }, self);
 }
 
 bool Window::last_error(std::string& out) const {
